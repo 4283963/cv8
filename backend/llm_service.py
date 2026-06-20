@@ -53,21 +53,108 @@ def build_user_prompt(code: str, language: str) -> str:
 请按照要求的 JSON 格式返回结果。"""
 
 
+def extract_markdown_code_block(content: str, language: str = None) -> str:
+    patterns = []
+    if language:
+        patterns.append(rf"```{language}\s*\n([\s\S]*?)\n```")
+    patterns.append(r"```[a-zA-Z0-9_+-]*\s*\n([\s\S]*?)\n```")
+    patterns.append(r"```\s*\n([\s\S]*?)\n```")
+
+    for pattern in patterns:
+        matches = re.findall(pattern, content)
+        if matches:
+            return matches[-1].strip()
+
+    return ""
+
+
+def extract_json_block(content: str) -> str:
+    json_block = extract_markdown_code_block(content, "json")
+    if json_block:
+        return json_block
+
+    brace_count = 0
+    start_idx = -1
+    for i, char in enumerate(content):
+        if char == "{":
+            if brace_count == 0:
+                start_idx = i
+            brace_count += 1
+        elif char == "}":
+            brace_count -= 1
+            if brace_count == 0 and start_idx != -1:
+                return content[start_idx : i + 1]
+
+    return ""
+
+
+def parse_issues_from_text(content: str) -> list:
+    issues = []
+    lines = content.split("\n")
+    current_issue = {}
+    in_issue = False
+
+    for line in lines:
+        stripped = line.strip()
+        if re.match(r"^\d+[\.\)、]", stripped):
+            if current_issue:
+                issues.append(current_issue)
+            current_issue = {
+                "description": re.sub(r"^\d+[\.\)、]\s*", "", stripped),
+                "severity": "medium",
+                "line": None,
+                "suggestion": "",
+            }
+            in_issue = True
+        elif in_issue and stripped.startswith("-"):
+            if "建议" in stripped or "改进" in stripped:
+                current_issue["suggestion"] = stripped[1:].strip()
+            else:
+                current_issue["description"] += " " + stripped[1:].strip()
+
+    if current_issue:
+        issues.append(current_issue)
+
+    return issues
+
+
+def clean_commented_code(code: str, language: str) -> str:
+    code = code.strip()
+
+    code = re.sub(r"^```[a-zA-Z0-9_+-]*\s*\n", "", code)
+    code = re.sub(r"\n```\s*$", "", code)
+
+    lines = code.split("\n")
+    cleaned = []
+    in_code = True
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_code = not in_code
+            continue
+        if not in_code:
+            continue
+        cleaned.append(line)
+
+    return "\n".join(cleaned).strip()
+
+
 def extract_json_from_response(content: str) -> dict:
     content = content.strip()
+
     try:
         return json.loads(content)
     except json.JSONDecodeError:
         pass
 
-    match = re.search(r"\{[\s\S]*\}", content)
-    if match:
+    json_str = extract_json_block(content)
+    if json_str:
         try:
-            return json.loads(match.group(0))
+            return json.loads(json_str)
         except json.JSONDecodeError:
             pass
 
-    raise ValueError("无法从模型响应中解析 JSON 格式")
+    return None
 
 
 def analyze_code(code: str, language: str) -> dict:
@@ -87,9 +174,24 @@ def analyze_code(code: str, language: str) -> dict:
     raw_content = response.choices[0].message.content
     result = extract_json_from_response(raw_content)
 
-    if "commented_code" not in result:
-        result["commented_code"] = code
-    if "issues" not in result:
-        result["issues"] = []
+    if result is None:
+        result = {}
+
+    if "commented_code" not in result or not result["commented_code"]:
+        md_code = extract_markdown_code_block(raw_content, language)
+        if not md_code:
+            md_code = extract_markdown_code_block(raw_content)
+        if md_code:
+            result["commented_code"] = clean_commented_code(md_code, language)
+        else:
+            result["commented_code"] = code
+
+    if "commented_code" in result and result["commented_code"]:
+        result["commented_code"] = clean_commented_code(
+            result["commented_code"], language
+        )
+
+    if "issues" not in result or not isinstance(result["issues"], list):
+        result["issues"] = parse_issues_from_text(raw_content)
 
     return result
